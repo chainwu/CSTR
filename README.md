@@ -20,12 +20,15 @@ The main manipulated input is:
 
 - `T_c(t)`: cooling-water temperature, in `K`
 
-The project supports two simulation paths:
+The project supports three simulation paths:
 
 - A deterministic simulator that directly integrates the nonlinear CSTR mass and
   energy balance equations.
 - A neural-network surrogate that learns the differential-equation right-hand
   side and then rolls the dynamics forward in time.
+- Physics-informed neural networks (PINNs) that predict `C_A(t)` and `T(t)`
+  directly while enforcing the CSTR differential equations through automatic
+  differentiation.
 
 The goal is to apply coolant-temperature changes and observe the reactor
 concentration and temperature responses, similar to textbook Figures 2.7 and
@@ -100,6 +103,39 @@ step. The simulator then integrates those learned derivatives with RK4. This
 allows the model to simulate dynamic responses, for example a step change in
 cooling-water temperature at a specified time.
 
+The PINN models are implemented in:
+
+```text
+scripts/train_pinn_step.py
+scripts/train_hybrid_pinn_step.py
+```
+
+The pure PINN predicts the state trajectory directly:
+
+```text
+t -> [C_A(t), T(t)]
+```
+
+Its loss uses the CSTR physics residuals:
+
+```text
+dC_A/dt - RHS_C_A(C_A, T, T_c) = 0
+dT/dt   - RHS_T(C_A, T, T_c)   = 0
+```
+
+The derivatives are computed by PyTorch automatic differentiation. The pure PINN
+does not use RK4 during prediction. For this CSTR step response, the pure PINN
+struggled because the `T_c = 290 K -> 305 K` step creates a stiff thermal
+excursion. A second data-assisted, or hybrid, PINN was therefore added. The
+hybrid PINN keeps the physics-residual loss but also uses RK4 trajectory samples
+as supervised anchors:
+
+```text
+loss = physics_residual_loss + RK4_data_loss
+```
+
+This hybrid formulation greatly improved agreement with the RK4 reference.
+
 Main scripts:
 
 | Script | Purpose |
@@ -108,6 +144,8 @@ Main scripts:
 | `scripts/train_surrogate.py` | Train the neural-network RHS surrogate |
 | `scripts/simulate_surrogate.py` | Simulate dynamics using the trained neural network |
 | `scripts/generate_doc_figures.py` | Generate textbook-style response figures |
+| `scripts/train_pinn_step.py` | Train a pure PINN for the coolant-step case |
+| `scripts/train_hybrid_pinn_step.py` | Train a data-assisted PINN using physics residuals plus RK4 data |
 
 ## 4. Training Process
 
@@ -145,6 +183,18 @@ Generate deterministic concentration and temperature response figures:
 
 ```bash
 python scripts/generate_doc_figures.py
+```
+
+Train the pure PINN for the `T_c = 290 K -> 305 K at 2 min` case:
+
+```bash
+python scripts/train_pinn_step.py --epochs 6000 --collocation 1536 --device cuda --out-dir outputs --print-every 1000 --lbfgs-steps 500
+```
+
+Train the data-assisted hybrid PINN for the same case:
+
+```bash
+python scripts/train_hybrid_pinn_step.py --epochs 6000 --collocation 1536 --data-batch 768 --data-weight 800 --device cuda --out-dir outputs --print-every 500
 ```
 
 Run tests:
@@ -257,3 +307,122 @@ T_c=305 K: final C_A=0.096356 mol/L, final T=380.481487 K
 A larger coolant temperature such as `T_c = 310 K` caused thermal runaway in the
 current deterministic model, so it was excluded from the final comparison
 figures.
+
+### Coolant Step: `T_c = 290 K -> 305 K at 2 min`
+
+A separate coolant-step case was simulated with deterministic RK4. The reactor
+starts at the stable steady state for `T_c = 290 K`, then the cooling-water
+temperature changes to `305 K` at `t = 2 min`.
+
+Generated deterministic step-response files:
+
+```text
+outputs/tc290_to_305_step.csv
+outputs/tc290_to_305_concentration.png
+outputs/tc290_to_305_temperature.png
+```
+
+Initial and final RK4 values:
+
+```text
+initial C_A = 0.951941 mol/L
+initial T   = 312.656209 K
+final C_A   = 0.076032 mol/L
+final T     = 385.206356 K
+```
+
+Concentration response:
+
+![T_c 290 K to 305 K concentration response](outputs/tc290_to_305_concentration.png)
+
+Reactor-temperature response:
+
+![T_c 290 K to 305 K temperature response](outputs/tc290_to_305_temperature.png)
+
+### PINN Result
+
+A pure PINN was trained for the same `T_c = 290 K -> 305 K at 2 min` case. The
+network predicts `C_A(t)` and `T(t)` directly, and the CSTR equations are enforced
+through automatic differentiation.
+
+Generated pure PINN files:
+
+```text
+outputs/cstr_pinn_tc290_to_305.pt
+outputs/pinn_tc290_to_305_comparison.csv
+outputs/pinn_vs_reference_concentration.png
+outputs/pinn_vs_reference_temperature.png
+```
+
+Pure PINN error compared with RK4:
+
+```text
+rmse_C_A = 4.237170e-01 mol/L
+rmse_T   = 3.660717e+01 K
+mae_C_A  = 3.069607e-01 mol/L
+mae_T    = 2.472009e+01 K
+```
+
+Final state comparison:
+
+```text
+RK4 final C_A  = 0.076032 mol/L
+RK4 final T    = 385.206356 K
+PINN final C_A = 0.664562 mol/L
+PINN final T   = 345.559387 K
+```
+
+The pure PINN result is not accurate enough for this case. Although the physics
+residual becomes small, the model misses the sharp nonlinear thermal response.
+
+Pure PINN concentration comparison:
+
+![Pure PINN concentration comparison](outputs/pinn_vs_reference_concentration.png)
+
+Pure PINN reactor-temperature comparison:
+
+![Pure PINN temperature comparison](outputs/pinn_vs_reference_temperature.png)
+
+### Hybrid PINN Result
+
+The hybrid PINN uses the same physics-residual loss as the pure PINN, but also
+adds supervised RK4 trajectory samples. This data-assisted PINN is much more
+accurate for the stiff coolant-step response.
+
+Generated hybrid PINN files:
+
+```text
+outputs/cstr_hybrid_pinn_tc290_to_305.pt
+outputs/hybrid_pinn_tc290_to_305_comparison.csv
+outputs/hybrid_pinn_vs_rk4_concentration.png
+outputs/hybrid_pinn_vs_rk4_temperature.png
+```
+
+Hybrid PINN error compared with RK4:
+
+```text
+rmse_C_A = 2.283563e-02 mol/L
+rmse_T   = 4.565760e+00 K
+mae_C_A  = 1.173540e-02 mol/L
+mae_T    = 2.157848e+00 K
+```
+
+Final state comparison:
+
+```text
+RK4 final C_A          = 0.076032 mol/L
+RK4 final T            = 385.206356 K
+Hybrid PINN final C_A  = 0.078666 mol/L
+Hybrid PINN final T    = 387.900330 K
+```
+
+The hybrid PINN reduced the temperature RMSE from about `36.6 K` for the pure
+PINN to about `4.57 K`, and it closely matched the final concentration.
+
+Hybrid PINN concentration comparison:
+
+![Hybrid PINN concentration comparison](outputs/hybrid_pinn_vs_rk4_concentration.png)
+
+Hybrid PINN reactor-temperature comparison:
+
+![Hybrid PINN temperature comparison](outputs/hybrid_pinn_vs_rk4_temperature.png)
